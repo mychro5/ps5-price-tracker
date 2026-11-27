@@ -107,7 +107,10 @@ async function savePrice(product, result) {
 }
 
 async function main() {
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({ 
+    headless: true,
+  args: ["--disable-http2"]
+  });
   const products = await getProducts();
 
   try {
