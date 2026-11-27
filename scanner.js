@@ -1,164 +1,92 @@
-
 const { chromium } = require("playwright");
+const fs = require("fs");
 
 const SUPABASE_URL = process.env.SUPABASE_URL;
-const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
+const SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
-if (!SUPABASE_URL || !SUPABASE_KEY) {
-  throw new Error("Missing Supabase GitHub Secrets.");
-}
+const CHALLENGE_WORDS = [
+  "captcha", "robot", "press & hold", "press and hold",
+  "access denied", "verify you are human", "unusual traffic",
+  "are you a human", "blocked", "px-captcha"
+];
 
 async function getProducts() {
-  const response = await fetch(
+  const res = await fetch(
     `${SUPABASE_URL}/rest/v1/products?active=eq.true&select=*`,
-    {
-      headers: {
-        apikey: SUPABASE_KEY,
-        Authorization: `Bearer ${SUPABASE_KEY}`
-      }
-    }
+    { headers: { apikey: SERVICE_KEY, Authorization: `Bearer ${SERVICE_KEY}` } }
   );
-
-  if (!response.ok) throw new Error(await response.text());
-  return response.json();
-}
-
-async function extractProductPrice(page) {
-  return page.evaluate(() => {
-    const candidates = [];
-
-    function inspect(value) {
-      if (!value || typeof value !== "object") return;
-
-      if (Array.isArray(value)) {
-        value.forEach(inspect);
-        return;
-      }
-
-      const type = value["@type"];
-      const types = Array.isArray(type) ? type : [type];
-
-      if (types.includes("Product")) {
-        const name = value.name || "";
-        const offers = Array.isArray(value.offers)
-          ? value.offers
-          : [value.offers];
-
-        for (const offer of offers) {
-          if (!offer) continue;
-
-          const price = Number(
-            offer.price ?? offer.lowPrice ??
-            offer.priceSpecification?.price
-          );
-
-          if (
-            /playstation|ps5/i.test(name) &&
-            Number.isFinite(price) &&
-            price > 0 &&
-            price < 3000
-          ) {
-            candidates.push({
-              name,
-              price,
-              availability: offer.availability || "unknown"
-            });
-          }
-        }
-      }
-
-      Object.values(value).forEach(inspect);
-    }
-
-    document.querySelectorAll(
-      'script[type="application/ld+json"]'
-    ).forEach(script => {
-      try {
-        inspect(JSON.parse(script.textContent));
-      } catch {}
-    });
-
-    return candidates;
-  });
-}
-
-async function savePrice(product, result) {
-  const response = await fetch(
-    `${SUPABASE_URL}/rest/v1/price_checks`,
-    {
-      method: "POST",
-      headers: {
-        apikey: SUPABASE_KEY,
-        Authorization: `Bearer ${SUPABASE_KEY}`,
-        "Content-Type": "application/json",
-        Prefer: "return=minimal"
-      },
-      body: JSON.stringify({
-        product_id: product.id,
-        price: result.price,
-        availability: String(result.availability)
-      })
-    }
-  );
-
-  if (!response.ok) {
-    throw new Error(await response.text());
-  }
+  if (!res.ok) throw new Error(`Supabase error: ${res.status} ${await res.text()}`);
+  return res.json();
 }
 
 async function main() {
-  const browser = await chromium.launch({ 
-    headless: true,
-  args: ["--disable-http2"]
-  });
+  fs.mkdirSync("diagnostics", { recursive: true });
   const products = await getProducts();
+  console.log(`Found ${products.length} active products\n`);
 
-  try {
-    for (const product of products) {
-      const page = await browser.newPage();
+  const browser = await chromium.launch({ headless: true });
+  const context = await browser.newContext({
+    userAgent:
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    locale: "en-US",
+    viewport: { width: 1366, height: 900 }
+  });
 
-      try {
-        console.log(`Checking ${product.retailer}: ${product.product_name}`);
+  const report = [];
 
-        await page.goto(product.product_url, {
-          waitUntil: "domcontentloaded",
-          timeout: 45000
+  for (let i = 0; i < products.length; i++) {
+    const p = products[i];
+    const entry = { retailer: p.retailer, product: p.product_name, url: p.product_url };
+    console.log(`=== [${i + 1}/${products.length}] ${p.retailer}: ${p.product_name} ===`);
+
+    const page = await context.newPage();
+    try {
+      const response = await page.goto(p.product_url, {
+        waitUntil: "domcontentloaded",
+        timeout: 45000
+      });
+      await page.waitForTimeout(6000);
+
+      entry.httpStatus = response ? response.status() : null;
+      entry.finalUrl = page.url();
+      entry.title = await page.title();
+
+      const bodyText = await page.evaluate(() => document.body ? document.body.innerText : "");
+      const lower = bodyText.toLowerCase();
+      entry.challengeWordsFound = CHALLENGE_WORDS.filter(w => lower.includes(w));
+      entry.bodyLength = bodyText.length;
+
+      entry.jsonLdProductCount = await page.evaluate(() => {
+        let count = 0;
+        document.querySelectorAll('script[type="application/ld+json"]').forEach(s => {
+          if (s.textContent.includes('"Product"')) count++;
         });
+        return count;
+      });
 
-        await page.waitForTimeout(3000);
+      const prices = bodyText.match(/\$\s?\d{1,4}(?:,\d{3})*(?:\.\d{2})?/g) || [];
+      entry.visiblePrices = [...new Set(prices)].slice(0, 15);
+      entry.mentionsPS5 = lower.includes("playstation") || lower.includes("ps5");
+      entry.snippet = bodyText.replace(/\s+/g, " ").slice(0, 300);
 
-        const results = await extractProductPrice(page);
-
-        // Require exactly one matching product price.
-        // Ambiguous search results are deliberately skipped.
-        if (results.length !== 1) {
-          console.log(
-            `Skipped: ${results.length} matching prices found.`
-          );
-          continue;
-        }
-
-        const result = results[0];
-
-        console.log(
-          `Found ${result.name}: $${result.price}`
-        );
-
-        await savePrice(product, result);
-        console.log("Price saved.");
-
-      } catch (error) {
-        console.log(`Could not check listing: ${error.message}`);
-      } finally {
-        await page.close();
-      }
+      await page.screenshot({
+        path: `diagnostics/${i + 1}-${p.retailer.replace(/\W/g, "")}.png`
+      });
+    } catch (err) {
+      entry.error = err.message.split("\n")[0];
     }
-  } finally {
-    await browser.close();
+    await page.close();
+
+    console.log(JSON.stringify(entry, null, 2) + "\n");
+    report.push(entry);
   }
+
+  fs.writeFileSync("diagnostics/report.json", JSON.stringify(report, null, 2));
+  await browser.close();
+  console.log("Diagnostic run complete.");
 }
 
-main().catch(error => {
-  console.error(error);
+main().catch(err => {
+  console.error("Fatal error:", err.message);
   process.exit(1);
 });
