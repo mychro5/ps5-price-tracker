@@ -1,0 +1,196 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PS5 Price Tracker</title>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 30px;
+      background: #10131c;
+      color: #f5f6fa;
+      font-family: Arial, sans-serif;
+    }
+    main { max-width: 1100px; margin: auto; }
+    h1 { margin-bottom: 8px; }
+    .subtitle { color: #a5adbd; margin-bottom: 28px; }
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 16px;
+      margin-bottom: 25px;
+    }
+    .card, .panel {
+      background: #1b2030;
+      border: 1px solid #30384c;
+      border-radius: 12px;
+      padding: 20px;
+    }
+    .card small { color: #a5adbd; }
+    .number { font-size: 28px; font-weight: bold; margin-top: 10px; }
+    .panel { margin-top: 20px; overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; margin-top: 15px; }
+    th, td {
+      padding: 14px 10px;
+      border-bottom: 1px solid #30384c;
+      text-align: left;
+    }
+    th { color: #a5adbd; font-size: 13px; }
+    a { color: #83aaff; }
+    .target { color: #69e6a2; font-weight: bold; }
+    .empty { color: #a5adbd; padding: 20px 0; }
+    .status { color: #a5adbd; font-size: 13px; margin-top: 15px; }
+    @media(max-width: 600px) {
+      body { padding: 16px; }
+      th, td { padding: 10px 6px; font-size: 13px; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <h1>🎮 PS5 Price Tracker</h1>
+  <p class="subtitle">Monitoring PlayStation 5 prices across major retailers</p>
+
+  <section class="stats">
+    <div class="card">
+      <small>Target price</small>
+      <div class="number">$500</div>
+    </div>
+    <div class="card">
+      <small>Products tracked</small>
+      <div class="number" id="product-count">—</div>
+    </div>
+    <div class="card">
+      <small>Lowest recorded price</small>
+      <div class="number" id="lowest-price">—</div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Tracked PS5 consoles</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Console</th>
+          <th>Retailer</th>
+          <th>Latest price</th>
+          <th>Availability</th>
+          <th>Product</th>
+        </tr>
+      </thead>
+      <tbody id="products">
+        <tr><td colspan="5">Loading products...</td></tr>
+      </tbody>
+    </table>
+    <p class="status" id="status">Connecting to database...</p>
+  </section>
+</main>
+
+<script>
+  // Replace these placeholders with your Supabase values.
+  const SUPABASE_URL = "YOUR_SUPABASE_URL";
+  const SUPABASE_KEY = "YOUR_SUPABASE_PUBLISHABLE_KEY";
+
+  const db = window.supabase.createClient(
+    SUPABASE_URL,
+    SUPABASE_KEY
+  );
+
+  async function loadDashboard() {
+    const status = document.getElementById("status");
+
+    try {
+      const { data: products, error } = await db
+        .from("products")
+        .select("*")
+        .eq("active", true);
+
+      if (error) throw error;
+
+      document.getElementById("product-count").textContent =
+        products.length;
+
+      if (!products.length) {
+        document.getElementById("products").innerHTML =
+          '<tr><td colspan="5" class="empty">No products added yet. We will add them in the next step.</td></tr>';
+        document.getElementById("lowest-price").textContent = "—";
+        status.textContent = "Database connected. Waiting for products.";
+        return;
+      }
+
+      const ids = products.map(p => p.id);
+
+      const { data: checks, error: priceError } = await db
+        .from("price_checks")
+        .select("*")
+        .in("product_id", ids)
+        .order("checked_at", { ascending: false });
+
+      if (priceError) throw priceError;
+
+      const latest = new Map();
+      checks.forEach(check => {
+        if (!latest.has(check.product_id)) {
+          latest.set(check.product_id, check);
+        }
+      });
+
+      const prices = [...latest.values()].map(p => Number(p.price));
+      document.getElementById("lowest-price").textContent =
+        prices.length ? "$" + Math.min(...prices).toFixed(2) : "—";
+
+      document.getElementById("products").innerHTML =
+        products.map(product => {
+          const price = latest.get(product.id);
+          const amount = price ? Number(price.price).toFixed(2) : null;
+          const reached = amount !== null && Number(amount) <= 500;
+
+          return `
+            <tr>
+              <td>${escapeHtml(product.product_name)}</td>
+              <td>${escapeHtml(product.retailer)}</td>
+              <td class="${reached ? "target" : ""}">
+                ${amount === null ? "Waiting for price" : "$" + amount}
+                ${reached ? " 🎯" : ""}
+              </td>
+              <td>${price ? escapeHtml(price.availability) : "Unknown"}</td>
+              <td><a href="${safeUrl(product.product_url)}" target="_blank" rel="noopener noreferrer">View</a></td>
+            </tr>
+          `;
+        }).join("");
+
+      status.textContent = "Last dashboard refresh: " +
+        new Date().toLocaleString();
+
+    } catch (error) {
+      console.error(error);
+      status.textContent = "Could not load data: " + error.message;
+    }
+  }
+
+  function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, char => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;",
+      '"': "&quot;", "'": "&#39;"
+    })[char]);
+  }
+
+  function safeUrl(value) {
+    try {
+      const url = new URL(value);
+      return ["https:", "http:"].includes(url.protocol)
+        ? escapeHtml(url.href) : "#";
+    } catch {
+      return "#";
+    }
+  }
+
+  loadDashboard();
+  setInterval(loadDashboard, 60000);
+</script>
+</body>
+</html>
